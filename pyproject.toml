@@ -1,0 +1,33 @@
+[project]
+name = "rider-recruit-agent-engine"
+version = "1.0.0"
+description = "Rider Recruit Agent Platform - Task 1/5: Agent Conversation Engine & Policy Knowledge Base (Contract v1)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.12",
+    "uvicorn>=0.34.0",
+    "pydantic>=2.10.6",
+    "sqlalchemy>=2.0.38",
+    "pg8000>=1.31.2",
+    "redis>=5.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.3",
+    "pytest-cov>=6.0.0",
+    "httpx>=0.28.1",
+    "ruff>=0.9.9",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

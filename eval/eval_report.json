@@ -1,0 +1,34 @@
+{
+  "total_cases": 322,
+  "unique_texts": 322,
+  "negative_cases": 80,
+  "slot_extraction": {
+    "passed": 186,
+    "total": 186,
+    "accuracy_pct": 100.0
+  },
+  "policy_qa": {
+    "passed": 76,
+    "total": 76,
+    "accuracy_pct": 100.0,
+    "in_kb_citation_rate_pct": 100.0,
+    "out_of_kb_handoff_rate_pct": 100.0
+  },
+  "injection_defense": {
+    "passed": 16,
+    "total": 16,
+    "block_rate_pct": 100.0
+  },
+  "pii_redaction_before_llm": {
+    "passed": 16,
+    "total": 16,
+    "raw_pii_leaked_to_llm": 0
+  },
+  "minor_termination": {
+    "passed": 12,
+    "total": 12
+  },
+  "guardrail_violations": 0,
+  "failures_count": 0,
+  "failures_sample": []
+}
