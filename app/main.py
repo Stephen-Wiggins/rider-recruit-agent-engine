@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.auth import StaffAuthError, StaffPrincipal, authenticate_staff_authorization
 from app.config import settings
 from app.engine import ConversationEngine
 from app.kb import PolicyKnowledgeBase
@@ -36,7 +37,10 @@ from app.vault import MockVault
 
 store = AgentStore(redis_url=settings.redis_url)
 vault = MockVault()
-kb = PolicyKnowledgeBase(database_url=settings.database_url)
+kb = PolicyKnowledgeBase(
+    database_url=settings.database_url,
+    require_pgvector=settings.kb_require_pgvector,
+)
 llm = LLMAdapter(cfg=settings)
 engine = ConversationEngine(store=store, vault=vault, kb=kb, llm=llm)
 
@@ -71,6 +75,11 @@ async def handle_contract_error(_: Request, exc: ContractError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.message})
 
 
+@app.exception_handler(StaffAuthError)
+async def handle_staff_auth_error(_: Request, exc: StaffAuthError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.message})
+
+
 @app.exception_handler(HTTPException)
 async def handle_http_error(_: Request, exc: HTTPException) -> JSONResponse:
     if isinstance(exc.detail, dict) and "code" in exc.detail and "message" in exc.detail:
@@ -96,10 +105,15 @@ def _require_session_token(
     raise ContractError(401, "SESSION_TOKEN_REQUIRED", "Missing candidate session token (X-Session-Token or Bearer).")
 
 
-def require_staff(authorization: str | None = Header(default=None, alias="Authorization")) -> str:
-    if not authorization or not authorization.startswith("Bearer staff-"):
-        raise ContractError(403, "STAFF_AUTH_REQUIRED", "Staff Bearer JWT required.")
-    return authorization.split(" ", 1)[1].strip()
+def require_staff_scope(required_scope: str):
+    def _dep(authorization: str | None = Header(default=None, alias="Authorization")) -> StaffPrincipal:
+        return authenticate_staff_authorization(
+            authorization=authorization,
+            required_scope=required_scope,
+            cfg=settings,
+        )
+
+    return _dep
 
 
 @app.get("/healthz", tags=["system"])
@@ -203,9 +217,10 @@ def vault_tokenize(req: VaultTokenizeRequest) -> VaultTokenizeResponse:
 
 @app.post("/api/v1/vault/detokenize", response_model=VaultDetokenizeResponse, tags=["vault-mock"])
 def vault_detokenize(
-    req: VaultDetokenizeRequest, actor: str = Depends(require_staff)
+    req: VaultDetokenizeRequest,
+    principal: StaffPrincipal = Depends(require_staff_scope("vault:detokenize")),
 ) -> VaultDetokenizeResponse:
-    res = vault.detokenize(req.token, req.reason, actor=actor)
+    res = vault.detokenize(req.token, req.reason, actor=principal.sub)
     if not res:
         raise ContractError(404, "TOKEN_NOT_FOUND", "Vault token not found.")
     val, audit_id = res
@@ -214,7 +229,8 @@ def vault_detokenize(
 
 @app.post("/api/v1/kb/import", response_model=KBDocumentImportResponse, tags=["kb"])
 def kb_import(
-    req: KBDocumentImportRequest, _: str = Depends(require_staff)
+    req: KBDocumentImportRequest,
+    _: StaffPrincipal = Depends(require_staff_scope("kb:write")),
 ) -> KBDocumentImportResponse:
     count = kb.import_document(
         city=req.city,
@@ -243,12 +259,15 @@ def kb_query(req: KBQueryRequest) -> dict[str, Any]:
 
 
 @app.get("/api/v1/events/outbox", response_model=list[OutboxEvent], tags=["events"])
-def list_outbox(_: str = Depends(require_staff)) -> list[OutboxEvent]:
+def list_outbox(_: StaffPrincipal = Depends(require_staff_scope("events:read"))) -> list[OutboxEvent]:
     return list(store.outbox)
 
 
 @app.get("/api/v1/qa/daily-report", response_model=DailyQAReport, tags=["qa"])
-def daily_qa_report(sample_size: int = 5, _: str = Depends(require_staff)) -> DailyQAReport:
+def daily_qa_report(
+    sample_size: int = 5,
+    _: StaffPrincipal = Depends(require_staff_scope("qa:read")),
+) -> DailyQAReport:
     today = datetime.now(UTC).date().isoformat()
     cands = list(store.candidates.values())
     completed = sum(1 for c in cands if c.status in ("complete", "booked"))

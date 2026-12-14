@@ -96,8 +96,16 @@ class ConversationEngine:
         cand = self.store.candidates[session["candidate_id"]]
         self.store.qa_stats["total_turns"] += 1
 
-        # 0. Pre-LLM redaction via Vault (AC4): raw PII NEVER reaches LLM or logs
-        redaction = self.vault.redact_for_llm(text, known_name=session.get("known_name_raw"))
+        # 0. Pre-LLM redaction via Vault (AC4): detect first-turn name AND separated numbers BEFORE logging or LLM!
+        missing_initial = _next_missing_slot(cand)
+        provisional_name = session.get("known_name_raw")
+        detected_name_this_turn: str | None = None
+        if not cand.name_token or missing_initial == "name":
+            detected_name_this_turn = extract_name(text, expect_name=(missing_initial == "name"))
+            if detected_name_this_turn:
+                provisional_name = detected_name_this_turn
+
+        redaction = self.vault.redact_for_llm(text, known_name=provisional_name)
         guardrail_flags: list[str] = []
         if redaction.sensitive_types:
             self.store.qa_stats["pii_redactions"] += 1
@@ -107,7 +115,7 @@ class ConversationEngine:
                 cand.phone_masked = redaction.phone_masked
                 cand.updated_at = utc_now_iso()
 
-        # Log only redacted user message (never raw sensitive PII)
+        # Log only fully redacted user message (never raw phone/ID/bank card or first-turn name)
         session["messages"].append(
             {"role": "user", "text": redaction.redacted_text, "at": utc_now_iso()}
         )
@@ -316,7 +324,7 @@ class ConversationEngine:
                 )
 
         if not cand.name_token or missing_before == "name":
-            name = extract_name(safe_for_parse, expect_name=(missing_before == "name"))
+            name = detected_name_this_turn or extract_name(safe_for_parse, expect_name=(missing_before == "name"))
             if name:
                 tok, masked = self.vault.tokenize("name", name)
                 cand.name_token = tok

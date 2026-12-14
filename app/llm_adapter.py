@@ -16,8 +16,8 @@ from app.vault import contains_raw_sensitive_pii, utc_now_iso
 
 @dataclass
 class LLMFaultInjection:
-    fail_primary: str | None = None  # "timeout" | "http_500" | "connection_error" | None
-    fail_backup: str | None = None  # "timeout" | "http_500" | "connection_error" | None
+    fail_primary: str | None = None  # "timeout" | "http_500" | "connection_error" | "blank_reply" | None
+    fail_backup: str | None = None  # "timeout" | "http_500" | "connection_error" | "blank_reply" | None
 
 
 @dataclass
@@ -66,7 +66,9 @@ class LLMAdapter:
         req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data["choices"][0]["message"]["content"]
+        content = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "")
+        if not content.strip():
+            raise ValueError("EMPTY_LLM_REPLY")
         usage = data.get("usage") or {}
         pt = int(usage.get("prompt_tokens") or max(1, len(raw) // 3))
         ct = int(usage.get("completion_tokens") or max(1, len(content) // 2))
@@ -111,6 +113,8 @@ class LLMAdapter:
             )
         if injected == "connection_error":
             raise ConnectionError(f"Simulated {tier} LLM connection refused")
+        if injected == "blank_reply":
+            raise ValueError(f"EMPTY_LLM_REPLY ({tier})")
 
         if mode == "openai_compat" and base_url:
             return self._call_openai_compat(
@@ -121,6 +125,8 @@ class LLMAdapter:
                 timeout_sec=self.cfg.llm_timeout_seconds,
             )
 
+        if not draft_reply or not draft_reply.strip():
+            raise ValueError(f"EMPTY_LLM_REPLY ({tier})")
         # Local deterministic mock OpenAI-compatible response
         prompt_tokens = max(12, sum(len(m["content"]) for m in messages) // 2)
         completion_tokens = max(8, len(draft_reply) // 2)
@@ -152,6 +158,8 @@ class LLMAdapter:
                 messages=messages,
                 draft_reply=draft_reply,
             )
+            if not reply or not reply.strip():
+                raise ValueError("EMPTY_LLM_REPLY (primary)")
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
             meta = LLMCallMeta(
                 model_used=self.cfg.llm_primary_model,
@@ -181,6 +189,8 @@ class LLMAdapter:
                 messages=messages,
                 draft_reply=draft_reply,
             )
+            if not reply or not reply.strip():
+                raise ValueError("EMPTY_LLM_REPLY (backup)")
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
             meta = LLMCallMeta(
                 model_used=self.cfg.llm_backup_model,

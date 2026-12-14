@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import logging
 import math
 import re
 import threading
@@ -15,6 +16,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from app.schemas import Citation, PolicyAnswer
+
+logger = logging.getLogger(__name__)
 
 EMBED_DIM = 64
 POLICY_DISCLAIMER = "免责声明：政策答复基于当前公开条款生成，具体标准以到站签署协议与最新公示为准。"
@@ -177,13 +180,16 @@ class PolicyKnowledgeBase:
 
     MIN_HYBRID_SCORE = 0.38
 
-    def __init__(self, database_url: str = "") -> None:
+    def __init__(self, database_url: str = "", require_pgvector: bool = False) -> None:
         self._lock = threading.RLock()
         self._chunks: list[KBChunk] = []
         self._engine: Engine | None = None
         self.pgvector_enabled = False
+        self.require_pgvector = require_pgvector
         if database_url:
             self._init_pg(database_url)
+        elif require_pgvector:
+            raise RuntimeError("KB_REQUIRE_PGVECTOR is enabled but DATABASE_URL is empty.")
         self.seed_default_policies()
 
     def _init_pg(self, database_url: str) -> None:
@@ -209,9 +215,15 @@ class PolicyKnowledgeBase:
                 )
             self._engine = engine
             self.pgvector_enabled = True
-        except Exception:
+        except Exception as exc:
             self._engine = None
             self.pgvector_enabled = False
+            logger.warning(
+                "PostgreSQL pgvector initialization failed (%s); falling back to in-memory hybrid KB.",
+                exc,
+            )
+            if self.require_pgvector:
+                raise RuntimeError(f"pgvector initialization failed in strict mode: {exc}") from exc
 
     def reset(self) -> None:
         with self._lock:

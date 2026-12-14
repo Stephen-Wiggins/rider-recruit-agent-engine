@@ -29,8 +29,12 @@ services:
     ports:
       - "8000:8000"
     environment:
+      APP_ENV: "${APP_ENV:-dev}"
       DATABASE_URL: "postgresql+pg8000://${POSTGRES_USER:-rider}:${POSTGRES_PASSWORD:-rider_demo_pass}@postgres:5432/${POSTGRES_DB:-rider_agent}"
+      KB_REQUIRE_PGVECTOR: "${KB_REQUIRE_PGVECTOR:-true}"
       REDIS_URL: "redis://valkey:6379/0"
+      STAFF_JWT_SECRET: "${STAFF_JWT_SECRET:-demo-staff-jwt-hs256-secret}"
+      ALLOW_DEMO_STAFF_TOKEN: "${ALLOW_DEMO_STAFF_TOKEN:-false}"
       LLM_PRIMARY_MODE: "${LLM_PRIMARY_MODE:-mock}"
       LLM_BACKUP_MODE: "${LLM_BACKUP_MODE:-mock}"
       LLM_PRIMARY_MODEL: "${LLM_PRIMARY_MODEL:-local-mock-primary-v1}"

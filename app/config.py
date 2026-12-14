@@ -6,9 +6,13 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Settings:
+    app_env: str = os.getenv("APP_ENV", "dev")  # dev | production
     database_url: str = os.getenv("DATABASE_URL", "")
+    kb_require_pgvector: bool = os.getenv("KB_REQUIRE_PGVECTOR", "false").lower() == "true"
     redis_url: str = os.getenv("REDIS_URL", "")
     webhook_hmac_secret: str = os.getenv("WEBHOOK_HMAC_SECRET", "demo-contract-v1-hmac-secret")
+    staff_jwt_secret: str = os.getenv("STAFF_JWT_SECRET", "demo-staff-jwt-hs256-secret")
+    allow_demo_staff_token: bool = os.getenv("ALLOW_DEMO_STAFF_TOKEN", "false").lower() == "true"
     llm_primary_mode: str = os.getenv("LLM_PRIMARY_MODE", "mock")  # mock | openai_compat
     llm_primary_base_url: str = os.getenv("LLM_PRIMARY_BASE_URL", "")
     llm_primary_api_key: str = os.getenv("LLM_PRIMARY_API_KEY", "")

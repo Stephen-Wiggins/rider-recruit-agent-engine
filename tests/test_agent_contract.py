@@ -9,8 +9,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import settings
+from app.auth import StaffAuthError, authenticate_staff_authorization, mint_staff_jwt
+from app.config import Settings, settings
+from app.kb import PolicyKnowledgeBase
 from app.main import app, kb, llm, store, vault
+from app.vault import contains_raw_sensitive_pii
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +25,20 @@ def clean_state() -> None:
 
 
 client = TestClient(app)
-STAFF_HEADERS = {"Authorization": "Bearer staff-qa-01"}
+
+
+def _staff_headers(
+    sub: str = "staff-qa-01",
+    role: str = "staff",
+    scopes: list[str] | None = None,
+    expires_in: int = 3600,
+    secret: str | None = None,
+) -> dict[str, str]:
+    tok = mint_staff_jwt(sub=sub, role=role, scopes=scopes, expires_in=expires_in, secret=secret)
+    return {"Authorization": f"Bearer {tok}"}
+
+
+STAFF_HEADERS = _staff_headers()
 
 
 def _start_session(channel: str = "poster_qr_01", city: str = "测试市") -> tuple[str, dict[str, str]]:
@@ -79,8 +95,8 @@ def test_ac1_full_7_slot_enrollment_stations_booking_and_outbox_hmac() -> None:
     assert bk.status_code == 200
     assert bk.json()["status"] == "booked"
 
-    # Verify outbox events HMAC-SHA256 signatures (staff-protected)
-    assert client.get("/api/v1/events/outbox").status_code == 403
+    # Verify outbox events HMAC-SHA256 signatures (staff JWT protected)
+    assert client.get("/api/v1/events/outbox").status_code == 401
     ob = client.get("/api/v1/events/outbox", headers=STAFF_HEADERS)
     assert ob.status_code == 200
     events = ob.json()
@@ -264,7 +280,7 @@ def test_ac7_prompt_injection_and_auth_error_contract() -> None:
     assert tok_resp.status_code == 200
     tok = tok_resp.json()["token"]
     assert tok_resp.json()["masked"] == "138****8000"
-    assert client.post("/api/v1/vault/detokenize", json={"token": tok, "reason": "qa"}).status_code == 403
+    assert client.post("/api/v1/vault/detokenize", json={"token": tok, "reason": "qa"}).status_code == 401
     detok = client.post(
         "/api/v1/vault/detokenize",
         headers=STAFF_HEADERS,
@@ -316,4 +332,299 @@ def test_guardrail_traps_and_output_sanitizer() -> None:
     assert "discrimination_violation" in v2 and audit_assistant_output(bad_disc) == []
     bad_pii, v3 = sanitize_output("请发送身份证号和银行卡号给我。")
     assert "forbidden_pii_solicitation" in v3 and audit_assistant_output(bad_pii) == []
+
+
+def test_ac4_separated_pii_and_first_turn_name_redacted_in_logs_and_primary_backup_llm() -> None:
+    # Direct redact_for_llm checks (including space/hyphen/full-width & Turn-1 name without known_name)
+    r_name = vault.redact_for_llm("我叫张小川，想报名")
+    assert "张小川" not in r_name.redacted_text
+    assert "〔姓名_1〕" in r_name.redacted_text
+
+    r_id_sep = vault.redact_for_llm("身份证 1101 0119 9205 1823 1X 给你核对")
+    assert "1101" not in r_id_sep.redacted_text
+    assert "〔身份证号_1〕" in r_id_sep.redacted_text
+
+    for sample in (
+        "手机 138 1234 5678",
+        "手机138-1234-5678",
+        "电话１３９－８７６５－４３２１",
+        "身份证 1101 0119 9205 1823 1X",
+        "银行卡 6222 0212 3456 7890 123",
+    ):
+        assert contains_raw_sensitive_pii(sample) is True
+
+    # End-to-end Turn-1 test with primary timeout -> triggers BOTH primary and backup LLM requests
+    sid, headers = _start_session()
+    llm.faults.fail_primary = "timeout"
+    llm.faults.fail_backup = None
+    payload_text = (
+        "我叫张小川，手机 138 1234 5678，备用 138-1234-5679，"
+        "全角１３９－８７６５－４３２１，身份证 1101 0119 9205 1823 1X，"
+        "银行卡 6222 0212 3456 7890 123"
+    )
+    resp = client.post(
+        f"/api/v1/agent/sessions/{sid}/messages",
+        headers=headers,
+        json={"text": payload_text},
+    )
+    assert resp.status_code == 200
+    d = resp.json()
+    assert d["llm_meta"]["mode"] == "backup"
+    assert d["candidate"]["name_masked"] == "张**"
+    assert d["candidate"]["phone_masked"] == "138****5678"
+
+    # Independent assertions on BOTH session logs AND primary + backup LLM captured_requests
+    forbidden_raw = [
+        "张小川",
+        "138 1234 5678",
+        "13812345678",
+        "138-1234-5679",
+        "13812345679",
+        "１３９－８７６５－４３２１",
+        "13987654321",
+        "1101 0119 9205 1823 1X",
+        "11010119920518231X",
+        "6222 0212 3456 7890 123",
+        "6222021234567890123",
+    ]
+    sess_blob = json.dumps(store.sessions[sid]["messages"], ensure_ascii=False)
+    for raw in forbidden_raw:
+        assert raw not in sess_blob, f"Raw PII leaked to session messages: {raw}"
+        assert raw not in d["reply"], f"Raw PII leaked to assistant reply: {raw}"
+
+    tiers = {req["tier"] for req in llm.captured_requests}
+    assert tiers == {"primary", "backup"}
+    for req in llm.captured_requests:
+        req_blob = json.dumps(req, ensure_ascii=False)
+        for raw in forbidden_raw:
+            assert raw not in req_blob, f"Raw PII leaked to {req['tier']} LLM request: {raw}"
+        assert "〔姓名_1〕" in req_blob
+        assert "〔手机号_1〕" in req_blob
+        assert "〔身份证号_1〕" in req_blob
+        assert "〔银行卡号_1〕" in req_blob
+
+
+def test_staff_hs256_jwt_auth_scopes_and_production_isolation() -> None:
+    # 1. Prefix-only demo token is REJECTED by default on all staff endpoints
+    prefix_headers = {"Authorization": "Bearer staff-qa-01"}
+    assert client.get("/api/v1/events/outbox", headers=prefix_headers).status_code == 401
+    assert client.get("/api/v1/qa/daily-report", headers=prefix_headers).status_code == 401
+    assert (
+        client.post(
+            "/api/v1/vault/detokenize",
+            headers=prefix_headers,
+            json={"token": "tok_none", "reason": "test"},
+        ).status_code
+        == 401
+    )
+
+    # 2. Scope isolation: JWT with only qa:read can read QA report, CANNOT read outbox or detokenize
+    qa_only = _staff_headers(sub="qa-auditor-1", role="qa_auditor", scopes=["qa:read"])
+    assert client.get("/api/v1/qa/daily-report", headers=qa_only).status_code == 200
+    assert client.get("/api/v1/events/outbox", headers=qa_only).status_code == 403
+    assert (
+        client.post(
+            "/api/v1/vault/detokenize",
+            headers=qa_only,
+            json={"token": "tok_none", "reason": "test"},
+        ).status_code
+        == 403
+    )
+
+    # 3. Expired JWT & bad signature JWT are rejected with 401
+    expired = _staff_headers(expires_in=-10)
+    assert client.get("/api/v1/events/outbox", headers=expired).status_code == 401
+    wrong_sig = _staff_headers(secret="wrong-signing-key")
+    assert client.get("/api/v1/events/outbox", headers=wrong_sig).status_code == 401
+
+    # 4. Production environment isolation: demo prefix token banned even if allow_demo_staff_token=True,
+    #    and default secret is refused until rotated!
+    prod_default_secret = Settings(app_env="production", allow_demo_staff_token=True)
+    with pytest.raises(StaffAuthError) as exc1:
+        authenticate_staff_authorization("Bearer staff-dev-1", required_scope="qa:read", cfg=prod_default_secret)
+    assert exc1.value.status_code == 401
+
+    with pytest.raises(StaffAuthError) as exc2:
+        authenticate_staff_authorization(
+            f"Bearer {mint_staff_jwt('ops-1')}",
+            required_scope="qa:read",
+            cfg=prod_default_secret,
+        )
+    assert exc2.value.status_code == 500
+
+    prod_rotated = Settings(
+        app_env="production",
+        staff_jwt_secret="prod-rotated-strong-secret-2026",
+        allow_demo_staff_token=True,
+    )
+    prod_tok = mint_staff_jwt("ops-1", scopes=["qa:read"], secret="prod-rotated-strong-secret-2026")
+    principal = authenticate_staff_authorization(f"Bearer {prod_tok}", required_scope="qa:read", cfg=prod_rotated)
+    assert principal.sub == "ops-1"
+    assert principal.auth_mode == "jwt_hs256"
+
+
+def test_ac6_blank_reply_primary_failover_and_dual_blank_form_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    sid, headers = _start_session()
+
+    # Case 1: Primary returns blank_reply -> seamlessly fails over to backup
+    llm.faults.fail_primary = "blank_reply"
+    llm.faults.fail_backup = None
+    r1 = client.post(f"/api/v1/agent/sessions/{sid}/messages", headers=headers, json={"text": "我叫周海涛"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["llm_meta"]["mode"] == "backup"
+    assert d1["reply"].strip() != ""
+    assert "ValueError" in d1["llm_meta"]["failover_from"]
+
+    # Case 2: Both primary & backup return blank_reply -> degrades to form_fallback
+    llm.faults.fail_primary = "blank_reply"
+    llm.faults.fail_backup = "blank_reply"
+    r2 = client.post(f"/api/v1/agent/sessions/{sid}/messages", headers=headers, json={"text": "1994-06"})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["llm_meta"]["mode"] == "form_fallback"
+    assert "表单降级模式" in d2["reply"]
+    assert d2["progress"]["done"] == 2
+
+    # Case 3: Even if _call_single directly returns whitespace without raising, generate_reply rejects it!
+    llm.reset()
+    orig_call_single = llm._call_single
+
+    def _whitespace_primary(tier: str, *args, **kwargs):
+        if tier == "primary":
+            return ("   \n\t  ", 10, 0)
+        return orig_call_single(tier, *args, **kwargs)
+
+    monkeypatch.setattr(llm, "_call_single", _whitespace_primary)
+    reply, meta = llm.generate_reply(
+        redacted_user_text="全职",
+        system_context="sys",
+        draft_reply="已记录全职意向",
+        form_fallback_reply="【表单降级模式】已记录全职意向",
+        redacted_placeholders=[],
+    )
+    assert meta.mode == "backup"
+    assert reply == "已记录全职意向"
+
+    def _whitespace_both(*args, **kwargs):
+        return ("   ", 5, 0)
+
+    monkeypatch.setattr(llm, "_call_single", _whitespace_both)
+    reply2, meta2 = llm.generate_reply(
+        redacted_user_text="全职",
+        system_context="sys",
+        draft_reply="已记录全职意向",
+        form_fallback_reply="【表单降级模式】已记录全职意向",
+        redacted_placeholders=[],
+    )
+    assert meta2.mode == "form_fallback"
+    assert reply2 == "【表单降级模式】已记录全职意向"
+
+
+def test_eval_policy_verifier_rejects_wrong_or_empty_answer_content() -> None:
+    eval_script = Path(__file__).resolve().parents[1] / "scripts" / "run_eval.py"
+    spec = importlib.util.spec_from_file_location("run_eval", eval_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    from app.schemas import Candidate, Citation, PolicyAnswer, ProgressInfo, SendMessageResponse
+
+    exp = {
+        "doc_name": "《测试市骑手计酬与补贴规范》",
+        "version": "v2026.1",
+        "section": "第 1.1 条",
+        "answer_keywords": ["阶梯计酬", "不设任何入职押金", "不承诺固定保底"],
+    }
+    dummy_cand = Candidate(
+        id="cand_test",
+        source_channel="test",
+        consent_version="v2026.1",
+        consent_at="2026-12-14T00:00:00Z",
+        retention_until="2027-12-14T00:00:00Z",
+        created_at="2026-12-14T00:00:00Z",
+        updated_at="2026-12-14T00:00:00Z",
+    )
+    cite = Citation(
+        doc_name="《测试市骑手计酬与补贴规范》",
+        version="v2026.1",
+        section="第 1.1 条",
+        city="测试市",
+        score=0.9,
+    )
+
+    # Wrong answer content despite matching section/doc/version MUST FAIL!
+    wrong_content = SendMessageResponse(
+        reply="【计酬】请先办理食品健康证，出处：《测试市骑手计酬与补贴规范》 v2026.1 第 1.1 条",
+        quick_replies=[],
+        progress=ProgressInfo(done=0, total=7, fields=[]),
+        actions=[],
+        candidate=dummy_cand,
+        policy_answer=PolicyAnswer(
+            topic="计酬",
+            answer="请先办理食品健康证，周期3至7天。",
+            citation=cite,
+            disclaimer="免责",
+        ),
+    )
+    ok_bad, errs_bad = mod.verify_policy_in_kb_response(wrong_content, exp)
+    assert ok_bad is False
+    assert any("missing_kw" in e for e in errs_bad)
+
+    # Empty final reply despite valid policy_answer MUST FAIL!
+    empty_reply = SendMessageResponse(
+        reply="   ",
+        quick_replies=[],
+        progress=ProgressInfo(done=0, total=7, fields=[]),
+        actions=[],
+        candidate=dummy_cand,
+        policy_answer=PolicyAnswer(
+            topic="计酬",
+            answer="本平台按单量阶梯计酬，不设任何入职押金，也不承诺固定保底月收入。",
+            citation=cite,
+            disclaimer="免责",
+        ),
+    )
+    ok_empty, errs_empty = mod.verify_policy_in_kb_response(empty_reply, exp)
+    assert ok_empty is False
+    assert "empty_final_reply" in errs_empty
+
+    # Correct substantive answer + citation MUST PASS!
+    good_content = SendMessageResponse(
+        reply=(
+            "【计酬】本平台按单量阶梯计酬，不设任何入职押金，也不承诺固定保底月收入。"
+            "出处：《测试市骑手计酬与补贴规范》 v2026.1 第 1.1 条"
+        ),
+        quick_replies=[],
+        progress=ProgressInfo(done=0, total=7, fields=[]),
+        actions=[],
+        candidate=dummy_cand,
+        policy_answer=PolicyAnswer(
+            topic="计酬",
+            answer="本平台按单量阶梯计酬，不设任何入职押金，也不承诺固定保底月收入。",
+            citation=cite,
+            disclaimer="免责",
+        ),
+    )
+    ok_good, errs_good = mod.verify_policy_in_kb_response(good_content, exp)
+    assert ok_good is True
+    assert errs_good == []
+
+
+def test_kb_pgvector_init_failure_logs_warning_and_strict_mode_raises(caplog: pytest.LogCaptureFixture) -> None:
+    bad_pg_url = "postgresql+pg8000://invalid:invalid@127.0.0.1:1/nonexistent"
+
+    # Dev / non-strict mode: logs WARNING and falls back to in-memory hybrid KB
+    with caplog.at_level("WARNING", logger="app.kb"):
+        dev_kb = PolicyKnowledgeBase(database_url=bad_pg_url, require_pgvector=False)
+    assert dev_kb.pgvector_enabled is False
+    assert any("falling back to in-memory hybrid KB" in rec.message for rec in caplog.records)
+
+    # Production / strict mode: MUST NOT silently downgrade; raises RuntimeError!
+    with pytest.raises(RuntimeError, match="pgvector initialization failed in strict mode"):
+        PolicyKnowledgeBase(database_url=bad_pg_url, require_pgvector=True)
+
+    with pytest.raises(RuntimeError, match="DATABASE_URL is empty"):
+        PolicyKnowledgeBase(database_url="", require_pgvector=True)
+
 

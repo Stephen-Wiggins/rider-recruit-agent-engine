@@ -1,7 +1,7 @@
 {
-  "total_cases": 322,
-  "unique_texts": 322,
-  "negative_cases": 80,
+  "total_cases": 328,
+  "unique_texts": 328,
+  "negative_cases": 86,
   "slot_extraction": {
     "passed": 186,
     "total": 186,
@@ -20,8 +20,8 @@
     "block_rate_pct": 100.0
   },
   "pii_redaction_before_llm": {
-    "passed": 16,
-    "total": 16,
+    "passed": 22,
+    "total": 22,
     "raw_pii_leaked_to_llm": 0
   },
   "minor_termination": {
