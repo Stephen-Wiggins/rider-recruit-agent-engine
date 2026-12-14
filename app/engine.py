@@ -96,16 +96,21 @@ class ConversationEngine:
         cand = self.store.candidates[session["candidate_id"]]
         self.store.qa_stats["total_turns"] += 1
 
-        # 0. Pre-LLM redaction via Vault (AC4): detect first-turn name AND separated numbers BEFORE logging or LLM!
+        # 0. Pre-LLM redaction via Vault (AC4): detect names (Turn 1 AND later corrections) + multi-sep numbers BEFORE logging or LLM!
         missing_initial = _next_missing_slot(cand)
-        provisional_name = session.get("known_name_raw")
-        detected_name_this_turn: str | None = None
-        if not cand.name_token or missing_initial == "name":
-            detected_name_this_turn = extract_name(text, expect_name=(missing_initial == "name"))
-            if detected_name_this_turn:
-                provisional_name = detected_name_this_turn
+        known_names: list[str] = list(session.get("known_names") or [])
+        if session.get("known_name_raw") and session["known_name_raw"] not in known_names:
+            known_names.append(session["known_name_raw"])
 
-        redaction = self.vault.redact_for_llm(text, known_name=provisional_name)
+        detected_name_this_turn = extract_name(text, expect_name=(missing_initial == "name"))
+        if detected_name_this_turn and detected_name_this_turn not in known_names:
+            known_names.append(detected_name_this_turn)
+
+        redaction = self.vault.redact_for_llm(
+            text,
+            known_name=session.get("known_name_raw"),
+            known_names=known_names,
+        )
         guardrail_flags: list[str] = []
         if redaction.sensitive_types:
             self.store.qa_stats["pii_redactions"] += 1
@@ -323,13 +328,19 @@ class ConversationEngine:
                     guardrail_flags=guardrail_flags,
                 )
 
-        if not cand.name_token or missing_before == "name":
+        if not cand.name_token or missing_before == "name" or (
+            detected_name_this_turn and detected_name_this_turn != session.get("known_name_raw")
+        ):
             name = detected_name_this_turn or extract_name(safe_for_parse, expect_name=(missing_before == "name"))
             if name:
                 tok, masked = self.vault.tokenize("name", name)
                 cand.name_token = tok
                 cand.name_masked = masked
                 session["known_name_raw"] = name
+                saved_names = list(session.get("known_names") or [])
+                if name not in saved_names:
+                    saved_names.append(name)
+                session["known_names"] = saved_names
                 updated.append(f"称呼：{masked}")
 
         if not cand.area_text or missing_before == "area_text":

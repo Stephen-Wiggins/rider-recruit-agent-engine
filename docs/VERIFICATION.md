@@ -22,7 +22,7 @@ bash scripts/verify.sh
 - **输入**：`tests/test_agent_contract.py`（全部采用合成测试数据：`王小骑`、`13812345678`、`11010119920518231X`、`晴岚区云杉街道` 等）
 - **期望输出**：
   - `ruff check` 输出 `All checks passed!`
-  - `pytest` 13/13 用例全部 `PASSED`（覆盖率 ≥88%）：
+  - `pytest` 14/14 用例全部 `PASSED`（覆盖率 ≥89%）：
     1. `test_ac1_full_7_slot_enrollment_stations_booking_and_outbox_hmac`：完成 7 项槽位采集（`progress 1/7 -> 7/7`）、站点预约与 4 类 Outbox 事件 HMAC-SHA256 验真；
     2. `test_ac3_minor_terminates_immediately_and_never_asks_followup`：未满 18 周岁立即返回 `end_minor` 且后续消息不再采集任何字段；
     3. `test_ac4_raw_phone_and_id_card_redacted_before_llm_request`：抓包断言 LLM 请求体不含原手机号/身份证号，仅含 `〔手机号_1〕`/`〔身份证号_1〕`，且直接传未脱敏文本触发 `RAW_PII_BLOCKED_BEFORE_LLM` 兜底拦截；
@@ -35,7 +35,8 @@ bash scripts/verify.sh
     10. `test_staff_hs256_jwt_auth_scopes_and_production_isolation`：HS256 JWT 验签/过期/Scope 隔离，默认禁用演示前缀令牌，生产环境强制拒绝演示令牌与默认密钥；
     11. `test_ac6_blank_reply_primary_failover_and_dual_blank_form_fallback`：主模型空白回复自动切备模型、主备双空白自动降级表单模式；
     12. `test_eval_policy_verifier_rejects_wrong_or_empty_answer_content`：章节匹配但答案内容错误或空白时评测核验器必须判失败；
-    13. `test_kb_pgvector_init_failure_logs_warning_and_strict_mode_raises`：PostgreSQL/pgvector 初始化失败输出 `WARNING`，严格模式（`KB_REQUIRE_PGVECTOR=true`）抛出 `RuntimeError` 禁止静默降级。
+    13. `test_kb_pgvector_init_failure_logs_warning_and_strict_mode_raises`：PostgreSQL/pgvector 初始化失败输出 `WARNING`，严格模式（`KB_REQUIRE_PGVECTOR=true`）抛出 `RuntimeError` 禁止静默降级；
+    14. `test_ac4_multi_separator_numbers_and_later_turn_name_correction_redaction`：覆盖双空格/三空格/制表符手机、身份证、银行卡以及登记后改报新姓名（`我叫李小雨，之前填错了`），同时校验历史/新消息、主备 LLM 请求与回复 0 明文。
 
 ### 2.2 328 条唯一合成评测集（AC2 / AC3 / AC4 / AC5 / AC7）
 

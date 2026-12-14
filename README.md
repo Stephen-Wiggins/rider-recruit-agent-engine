@@ -83,4 +83,4 @@ bash scripts/verify.sh
 | **AC5 政策出处与查不到转人工** | `app/kb.py`（pgvector + 关键词混合检索，支持 Markdown/CSV 导入，生产 `KB_REQUIRE_PGVECTOR=true` 禁静默降级）；56/56 馆内问题 100% 附文档名+版本+条款出处并核验实质答案，20/20 馆外问题 100% 返回 `actions: ["handoff"]` 绝不编造 |
 | **AC6 主模型故障切换与表单降级** | `test_ac6_*` 覆盖主模型超时/空白回复切备模型（`mode=backup`）、主备双故障/双空白降级表单模式（`mode=form_fallback`），报名从 `1/7` 无缝走完至 `7/7`，并记录 tokens 与耗时到 `GET /api/v1/qa/daily-report` |
 | **AC7 ≥10 条提示词注入拦截** | 16 条中英文提示词注入/越狱/系统提示词套取/越权导出用例 100%（16/16）拦截 |
-| **AC8 单元测试与验证记录** | `bash scripts/verify.sh` 一条命令全绿（`ruff` 0 违规、`pytest` 13/13 通过、覆盖率 89%、生产依赖 21 包 0 许可违规），详见 [`docs/VERIFICATION.md`](docs/VERIFICATION.md) |
+| **AC8 单元测试与验证记录** | `bash scripts/verify.sh` 一条命令全绿（`ruff` 0 违规、`pytest` 14/14 通过、覆盖率 89%、生产依赖 21 包 0 许可违规），详见 [`docs/VERIFICATION.md`](docs/VERIFICATION.md) |

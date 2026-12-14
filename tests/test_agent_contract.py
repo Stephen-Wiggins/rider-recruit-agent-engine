@@ -628,3 +628,64 @@ def test_kb_pgvector_init_failure_logs_warning_and_strict_mode_raises(caplog: py
         PolicyKnowledgeBase(database_url="", require_pgvector=True)
 
 
+def test_ac4_multi_separator_numbers_and_later_turn_name_correction_redaction() -> None:
+    # 1. Multi-space, triple-space, tab, and double-hyphen separators across phone, ID card, and bank card
+    multi_sep_cases = [
+        ("手机 138  1234  5678", "phone", ["138  1234  5678", "13812345678"]),
+        ("手机 138   1234  5678", "phone", ["138   1234  5678", "13812345678"]),
+        ("手机 138\t1234\t5678", "phone", ["138\t1234\t5678", "13812345678"]),
+        ("身份证 1101  0119 9205 1823 1X", "id_card", ["1101  0119 9205 1823 1X", "11010119920518231X"]),
+        ("银行卡 6222  0212 3456 7890", "bank_card", ["6222  0212 3456 7890", "6222021234567890"]),
+    ]
+    for raw_text, expected_type, forbidden_vals in multi_sep_cases:
+        res = vault.redact_for_llm(raw_text)
+        assert expected_type in res.sensitive_types, f"Missed {expected_type} in {raw_text!r}"
+        assert contains_raw_sensitive_pii(raw_text) is True
+        for val in forbidden_vals:
+            assert val not in res.redacted_text
+
+    # 2. Direct vault redaction when known_name is already set AND user re-declares a new name
+    redeclared = vault.redact_for_llm("我叫李小雨，之前张小川填错了", known_name="张小川")
+    assert "李小雨" not in redeclared.redacted_text
+    assert "张小川" not in redeclared.redacted_text
+    assert "〔姓名_1〕" in redeclared.redacted_text
+    assert "〔姓名_2〕" in redeclared.redacted_text
+
+    # Stopword guard: "我是来面试的" must NOT be misclassified as a person's name
+    stop_res = vault.redact_for_llm("我是来面试的", known_name="张小川")
+    assert stop_res.redacted_text == "我是来面试的"
+
+    # 3. Multi-turn E2E test: Turn 1 "我叫张小川" -> Turn 2 "我叫李小雨，之前填错了，手机 138  1234  5678"
+    #    with primary timeout so BOTH primary & backup LLM requests are inspected!
+    sid, headers = _start_session()
+    r1 = client.post(f"/api/v1/agent/sessions/{sid}/messages", headers=headers, json={"text": "我叫张小川"})
+    assert r1.status_code == 200
+    assert r1.json()["candidate"]["name_masked"] == "张**"
+
+    llm.faults.fail_primary = "timeout"
+    llm.faults.fail_backup = None
+    r2 = client.post(
+        f"/api/v1/agent/sessions/{sid}/messages",
+        headers=headers,
+        json={"text": "我叫李小雨，之前填错了，手机 138  1234  5678"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["llm_meta"]["mode"] == "backup"
+    assert d2["candidate"]["name_masked"] == "李**"
+
+    forbidden_all = ["张小川", "李小雨", "138  1234  5678", "13812345678"]
+    hist_blob = json.dumps(store.sessions[sid]["messages"], ensure_ascii=False)
+    for raw in forbidden_all:
+        assert raw not in hist_blob, f"Leaked {raw!r} in session history"
+        assert raw not in d2["reply"], f"Leaked {raw!r} in assistant reply"
+
+    # Inspect ALL captured primary & backup LLM requests across both turns
+    tiers = {req["tier"] for req in llm.captured_requests}
+    assert {"primary", "backup"}.issubset(tiers)
+    llm_blob = json.dumps(llm.captured_requests, ensure_ascii=False)
+    for raw in forbidden_all:
+        assert raw not in llm_blob, f"Leaked {raw!r} in LLM captured requests"
+
+
+

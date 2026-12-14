@@ -10,7 +10,7 @@ _FULLWIDTH_TRANS = str.maketrans(
     "０１２３４５６７８９Ｘｘ－—–‑\u3000\u00a0",
     "0123456789Xx----  ",
 )
-_SEP = r"[\s-]?"
+_SEP = r"[\s-]*"
 
 PHONE_RE = re.compile(
     rf"(?<!\d)1{_SEP}[3-9](?:{_SEP}\d){{9}}(?!\d)"
@@ -41,7 +41,7 @@ def utc_now_iso() -> str:
 
 def mask_pii(pii_type: str, value: str) -> str:
     s = value.strip()
-    compact = re.sub(r"[\s-]", "", s)
+    compact = re.sub(r"[\s-]+", "", normalize_digits_and_separators(s))
     if pii_type == "phone":
         digits = "".join(ch for ch in compact if ch.isdigit())
         if len(digits) >= 7:
@@ -107,7 +107,12 @@ class MockVault:
             )
             return rec["value"], audit_id
 
-    def redact_for_llm(self, text: str, known_name: str | None = None) -> RedactionResult:
+    def redact_for_llm(
+        self,
+        text: str,
+        known_name: str | None = None,
+        known_names: list[str] | None = None,
+    ) -> RedactionResult:
         """Replace all sensitive PII with 〔类型_N〕 placeholders BEFORE text ever reaches an LLM."""
         redacted = normalize_digits_and_separators(text)
         placeholders: list[str] = []
@@ -116,13 +121,13 @@ class MockVault:
         phone_token: str | None = None
         phone_masked: str | None = None
 
-        # 1. ID cards (18-digit, including space/hyphen/full-width separated forms) - run before bank/phone
+        # 1. ID cards (18-digit, including multi-space/tab/hyphen/full-width separated forms)
         id_counter = 0
 
         def _rep_id(m: re.Match[str]) -> str:
             nonlocal id_counter
             id_counter += 1
-            normalized = re.sub(r"[\s-]", "", m.group(0)).upper()
+            normalized = re.sub(r"[\s-]+", "", m.group(0)).upper()
             tok, _ = self.tokenize("id_card", normalized)
             ph = f"〔身份证号_{id_counter}〕"
             placeholders.append(ph)
@@ -133,13 +138,13 @@ class MockVault:
 
         redacted = ID_CARD_18_RE.sub(_rep_id, redacted)
 
-        # 2. Bank cards (16-19 digits, including separated forms)
+        # 2. Bank cards (16-19 digits, including multi-separator forms)
         bank_counter = 0
 
         def _rep_bank(m: re.Match[str]) -> str:
             nonlocal bank_counter
             bank_counter += 1
-            normalized = re.sub(r"[\s-]", "", m.group(0))
+            normalized = re.sub(r"[\s-]+", "", m.group(0))
             tok, _ = self.tokenize("bank_card", normalized)
             ph = f"〔银行卡号_{bank_counter}〕"
             placeholders.append(ph)
@@ -150,13 +155,13 @@ class MockVault:
 
         redacted = BANK_CARD_RE.sub(_rep_bank, redacted)
 
-        # 3. Mobile phones (11-digit CN mobile, including space/hyphen/full-width separated forms)
+        # 3. Mobile phones (11-digit CN mobile, including multi-space/tab/hyphen/full-width forms)
         phone_counter = 0
 
         def _rep_phone(m: re.Match[str]) -> str:
             nonlocal phone_counter, phone_token, phone_masked
             phone_counter += 1
-            normalized = re.sub(r"[\s-]", "", m.group(0))
+            normalized = re.sub(r"[\s-]+", "", m.group(0))
             tok, masked = self.tokenize("phone", normalized)
             if phone_token is None:
                 phone_token = tok
@@ -170,19 +175,27 @@ class MockVault:
 
         redacted = PHONE_RE.sub(_rep_phone, redacted)
 
-        # 4. Candidate name: redact known_name OR explicit self-introduction (e.g. "我叫张小川") even on Turn 1
-        target_name = known_name.strip() if known_name else None
-        if not target_name:
-            from app.extractors import extract_name
+        # 4. Candidate names: ALWAYS check explicit self-introduction on EVERY turn AND redact both old & new names!
+        from app.extractors import extract_name
 
-            target_name = extract_name(redacted, expect_name=False)
+        names_to_mask: list[str] = []
+        for candidate_name in [*(known_names or []), known_name, extract_name(redacted, expect_name=False)]:
+            if candidate_name:
+                clean_n = candidate_name.strip()
+                if len(clean_n) >= 2 and clean_n not in names_to_mask:
+                    names_to_mask.append(clean_n)
 
-        if target_name and len(target_name) >= 2 and target_name in redacted:
-            tok, _ = self.tokenize("name", target_name)
-            ph = "〔姓名_1〕"
-            placeholders.append(ph)
-            mapping[ph] = tok
-            redacted = redacted.replace(target_name, ph)
+        # Sort longest-first to avoid partial substring replacement
+        names_to_mask.sort(key=len, reverse=True)
+        name_counter = 0
+        for target_name in names_to_mask:
+            if target_name in redacted:
+                name_counter += 1
+                tok, _ = self.tokenize("name", target_name)
+                ph = f"〔姓名_{name_counter}〕"
+                placeholders.append(ph)
+                mapping[ph] = tok
+                redacted = redacted.replace(target_name, ph)
 
         return RedactionResult(
             redacted_text=redacted,

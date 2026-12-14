@@ -40,7 +40,43 @@ NON_NAME_WORDS = {
     "推荐站点",
     "怎么算",
     "不清楚",
+    "来面试",
+    "来报名",
+    "来应聘",
+    "来咨询",
+    "外地人",
+    "本地人",
+    "女骑手",
+    "男骑手",
+    "新骑手",
+    "骑手",
+    "小白",
+    "学生",
+    "女生",
+    "男生",
+    "零基础",
+    "第一次",
 }
+
+NON_NAME_PREFIXES = (
+    "来面试",
+    "来报名",
+    "来应聘",
+    "来咨询",
+    "想报名",
+    "想应聘",
+    "之前",
+    "已经",
+    "正在",
+    "没有",
+    "不是",
+    "外地",
+    "本地",
+    "新手",
+    "小白",
+    "全职",
+    "兼职",
+)
 
 POLICY_QUESTION_CUES = (
     "怎么",
@@ -148,13 +184,18 @@ def is_minor(birth_ym: str) -> bool:
 def extract_name(text: str, expect_name: bool = False) -> str | None:
     cleaned = text.strip()
     m = re.search(
-        r"(?:我叫|叫我|姓名[:：]?|称呼[:：]?|名字是|我是)\s*([\u4e00-\u9fa5A-Za-z·]{2,12})",
+        r"(我叫|改叫|其实叫|叫我|姓名是|姓名[:：]|称呼[:：]|名字是|名字叫|我是)\s*([\u4e00-\u9fa5A-Za-z·]{2,12})",
         cleaned,
     )
     if m:
-        cand = m.group(1).strip()
-        cand = re.split(r"[，,。！？\s]|出生|今年|住在|在|想做|打算", cand)[0]
-        if len(cand) >= 2 and cand not in NON_NAME_WORDS:
+        prefix, raw_cand = m.group(1), m.group(2).strip()
+        cand = re.split(r"[，,。！？\s]|出生|今年|住在|在|想做|打算|之前|就行|吧|啊", raw_cand)[0]
+        if (
+            len(cand) >= 2
+            and cand not in NON_NAME_WORDS
+            and not any(cand.startswith(p) for p in NON_NAME_PREFIXES)
+            and not (prefix == "我是" and cand.endswith("的"))
+        ):
             return cand
     m_sur = re.search(r"姓([\u4e00-\u9fa5])(?:[，,\s]*(?:叫|称呼)?([\u4e00-\u9fa5]{1,3}))?", cleaned)
     if m_sur:
